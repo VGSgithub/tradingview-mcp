@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert';
-import { mapTradeRecord } from '../src/core/data.js';
+import { mapTradeRecord, shapeTradesResult } from '../src/core/data.js';
 
 // Fixtures captured from a live TradingView chart (BYBIT:BTCUSD.P 1h) by reading
 // reportData().trades directly. These are verbatim TradingView records — the
@@ -93,5 +93,49 @@ describe('mapTradeRecord', () => {
   test('mapping a sequence preserves order and monotonic time', () => {
     const seq = [LONG_FIRST, LONG_CLOSED].map(mapTradeRecord);
     assert.ok(seq[0].entry_time_ms < seq[1].entry_time_ms);
+  });
+});
+
+// ── response shaping ──────────────────────────────────────────────────────
+// Regression guard for a wiring bug that unit tests on the mapper alone could
+// not catch: the page was changed to return raw records under `raw`, but the
+// response still read `.trades`, so the mapped array was computed and discarded.
+// The result carried trade_count: 3 with trades: [] and success: true — every
+// field plausible in isolation.
+describe('shapeTradesResult', () => {
+  const RAW = { raw: [LONG_FIRST, LONG_CLOSED], total_trades: 777, strategy: 'S', source: 'internal_api' };
+
+  test('trade_count always equals trades.length', () => {
+    const r = shapeTradesResult(RAW);
+    assert.strictEqual(r.trade_count, r.trades.length);
+    assert.strictEqual(r.trade_count, 2);
+  });
+
+  test('returns the MAPPED records, not the raw ones', () => {
+    const r = shapeTradesResult(RAW);
+    assert.ok(r.trades[0].entry_time_ms, 'expected normalised field');
+    assert.strictEqual(r.trades[0].e, undefined, 'raw record leaked through');
+  });
+
+  test('success is false when nothing mapped, and count agrees', () => {
+    for (const empty of [{}, { raw: [] }, { raw: null }, null]) {
+      const r = shapeTradesResult(empty);
+      assert.strictEqual(r.success, false);
+      assert.strictEqual(r.trade_count, 0);
+      assert.deepStrictEqual(r.trades, []);
+    }
+  });
+
+  test('passes through total_trades and the strategy diagnostics', () => {
+    const r = shapeTradesResult({ ...RAW, strategy_count: 5, available_strategies: ['a', 'b'] });
+    assert.strictEqual(r.total_trades, 777);
+    assert.strictEqual(r.strategy, 'S');
+    assert.strictEqual(r.strategy_count, 5);
+    assert.deepStrictEqual(r.available_strategies, ['a', 'b']);
+  });
+
+  test('unhidden note only appears when strategies were unhidden', () => {
+    assert.strictEqual(shapeTradesResult(RAW, { unhidden: [] }).unhidden_strategies, undefined);
+    assert.deepStrictEqual(shapeTradesResult(RAW, { unhidden: ['X'] }).unhidden_strategies, ['X']);
   });
 });

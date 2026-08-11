@@ -5,7 +5,12 @@ import { evaluate, evaluateAsync, KNOWN_PATHS, safeString } from '../connection.
 import { waitForChartReady } from '../wait.js';
 
 const MAX_OHLCV_BARS = 500;
-const MAX_TRADES = 20;
+// Default page size stays 20 (interactive "show me recent trades"), but the
+// ceiling has to clear a full backtest history: exporting a strategy's trades
+// for walk-forward analysis needs all of them, and a 20-trade cap silently
+// truncates a 777-trade report to its tail.
+const MAX_TRADES = 10000;
+const DEFAULT_TRADES = 20;
 
 // Round to 8 dp — enough to kill float noise (29899.999999997 → 29900) without
 // destroying precision on forex/crypto prices. The old 2-dp rounding flattened
@@ -362,7 +367,7 @@ export function mapTradeRecord(tr) {
 }
 
 export async function getTrades({ max_trades, strategy, oldest_first } = {}) {
-  const limit = Math.min(max_trades || 20, MAX_TRADES);
+  const limit = Math.min(max_trades || DEFAULT_TRADES, MAX_TRADES);
   const ready = await ensureStrategyTesterReady();
   const sel = strategy === undefined || strategy === null ? 'undefined' : safeString(strategy);
   const trades = await evaluate(`
@@ -407,18 +412,34 @@ export async function getTrades({ max_trades, strategy, oldest_first } = {}) {
       } catch(e) { return {trades: [], source: 'internal_api', error: e.message}; }
     })()
   `);
-  const mapped = Array.isArray(trades?.raw) ? trades.raw.map(mapTradeRecord) : [];
+  return shapeTradesResult(trades, ready);
+}
+
+/**
+ * Shape the page-context result into the tool response. Pure and exported so the
+ * wiring is testable — a bug here does not surface as an exception, it surfaces
+ * as a plausible-looking response, which is worse.
+ *
+ * Concretely: an earlier version returned `evalResult.trades` while the page had
+ * been changed to return raw records under `raw`. The mapped array was computed
+ * and thrown away, so the response carried `trade_count: 3` alongside
+ * `trades: []` and `success: true`. Every field looked reasonable in isolation.
+ * `trade_count` is therefore derived from the SAME array that is returned, and
+ * the invariant is pinned by test.
+ */
+export function shapeTradesResult(evalResult, ready = { unhidden: [] }) {
+  const mapped = Array.isArray(evalResult?.raw) ? evalResult.raw.map(mapTradeRecord) : [];
   return {
     success: mapped.length > 0,
-    trade_count: mapped.length, total_trades: trades?.total_trades ?? 0,
-    strategy: trades?.strategy, strategy_count: trades?.strategy_count,
+    trade_count: mapped.length, total_trades: evalResult?.total_trades ?? 0,
+    strategy: evalResult?.strategy, strategy_count: evalResult?.strategy_count,
     // Always echoed: with several strategies loaded, an unpinned call is
     // order-dependent and can silently resolve to a different one than a
     // previous call did. Surfacing the resolved name makes that visible.
-    available_strategies: trades?.available_strategies,
-    source: trades?.source, trades: trades?.trades || [],
-    ...(ready.unhidden.length && { unhidden_strategies: ready.unhidden, note: 'Strategy was hidden on the chart; it was made visible so trades could compute.' }),
-    error: trades?.error,
+    available_strategies: evalResult?.available_strategies,
+    source: evalResult?.source, trades: mapped,
+    ...(ready?.unhidden?.length && { unhidden_strategies: ready.unhidden, note: 'Strategy was hidden on the chart; it was made visible so trades could compute.' }),
+    error: evalResult?.error,
   };
 }
 
