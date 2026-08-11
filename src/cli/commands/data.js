@@ -60,14 +60,23 @@ register('data', {
     }],
     ['strategy', {
       description: 'Get strategy performance metrics',
-      handler: () => core.getStrategyResults(),
+      options: {
+        strategy: { type: 'string', short: 's', description: 'Strategy name substring or index (pins which strategy is read)' },
+      },
+      handler: (opts) => core.getStrategyResults({ strategy: opts.strategy }),
     }],
     ['trades', {
-      description: 'Get strategy trade list',
+      description: 'Get strategy trades (entry/exit epoch-ms timestamps, side, prices, qty)',
       options: {
         max: { type: 'string', short: 'n', description: 'Max trades to return' },
+        strategy: { type: 'string', short: 's', description: 'Strategy name substring or index (pins which strategy is read)' },
+        oldest: { type: 'boolean', description: 'Return oldest trades instead of most recent' },
       },
-      handler: (opts) => core.getTrades({ max_trades: opts.max ? Number(opts.max) : undefined }),
+      handler: (opts) => core.getTrades({
+        max_trades: opts.max ? Number(opts.max) : undefined,
+        strategy: opts.strategy,
+        oldest_first: opts.oldest,
+      }),
     }],
     ['equity', {
       description: 'Get strategy equity curve',

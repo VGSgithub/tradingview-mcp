@@ -18,15 +18,19 @@ export function registerDataTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_strategy_results', 'Get strategy performance metrics from Strategy Tester. Auto-opens the panel and auto-unhides a hidden strategy (TradingView never computes reports for hidden strategies); result includes unhidden_strategies when that happened.', {}, async () => {
-    try { return jsonResult(await core.getStrategyResults()); }
+  server.tool('data_get_strategy_results', 'Get strategy performance metrics from Strategy Tester. Auto-opens the panel and auto-unhides a hidden strategy (TradingView never computes reports for hidden strategies); result includes unhidden_strategies when that happened. Pin `strategy` when several are on the chart, and pass the same value to data_get_trades so metrics and trades come from the same one. NOTE: TradingView reports these gross — commission_paid is 0 unless configured in the strategy.', {
+    strategy: z.string().optional().describe('Strategy name substring (case-insensitive) or index, to pin which strategy is read. Response always echoes the resolved `strategy` and `available_strategies`.'),
+  }, async ({ strategy }) => {
+    try { return jsonResult(await core.getStrategyResults({ strategy })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_trades', 'Get trade list from Strategy Tester. Auto-opens the panel and auto-unhides a hidden strategy.', {
+  server.tool('data_get_trades', 'Get closed trades from Strategy Tester, each with entry/exit epoch-ms timestamps, side, prices and qty. Auto-opens the panel and auto-unhides a hidden strategy. Pin `strategy` when several are on the chart — an unpinned call resolves to whichever reports first and can differ between calls.', {
     max_trades: z.coerce.number().optional().describe('Maximum trades to return'),
-  }, async ({ max_trades }) => {
-    try { return jsonResult(await core.getTrades({ max_trades })); }
+    strategy: z.string().optional().describe('Strategy name substring (case-insensitive) or index, to pin which strategy is read. Response always echoes the resolved `strategy` and `available_strategies`.'),
+    oldest_first: z.coerce.boolean().optional().describe('Return the oldest trades instead of the most recent (default false = most recent).'),
+  }, async ({ max_trades, strategy, oldest_first }) => {
+    try { return jsonResult(await core.getTrades({ max_trades, strategy, oldest_first })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 

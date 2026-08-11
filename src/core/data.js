@@ -47,15 +47,45 @@ const FIND_STRATEGY_JS = `
   // computed (the one selected in the Strategy Tester panel). With multiple
   // strategies on the chart, only the selected one has non-null reportData,
   // so returning the first strategy blindly reads the wrong (empty) one.
-  function findStrategy() {
+  //
+  // selector (optional) pins the choice: a case-insensitive substring of the
+  // strategy name, or a numeric index into the strategy list. Without it, "first
+  // with a computed report" is order-dependent and can resolve DIFFERENTLY
+  // between two calls in the same session -- unhiding a strategy causes its
+  // report to compute, which can change who wins. That silently pairs one
+  // strategy's metrics with another's trades. Callers should always echo
+  // name/available back to the user so a mismatch is visible.
+  function findStrategy(selector) {
     var strategies = findStrategies();
+    var names = [];
+    for (var n = 0; n < strategies.length; n++) names.push(strategies[n].name);
+    function _wrap(entry, rd) {
+      return { strat: entry.s, report: rd, name: entry.name,
+               strategy_count: strategies.length, available: names };
+    }
+    if (selector !== undefined && selector !== null && selector !== '') {
+      var idx = -1;
+      if (typeof selector === 'number' || /^[0-9]+$/.test(String(selector))) {
+        idx = parseInt(selector, 10);
+      } else {
+        var needle = String(selector).toLowerCase();
+        for (var k = 0; k < strategies.length; k++) {
+          if (String(strategies[k].name || '').toLowerCase().indexOf(needle) !== -1) { idx = k; break; }
+        }
+      }
+      if (idx < 0 || idx >= strategies.length) {
+        return { error: 'No strategy matched selector ' + JSON.stringify(selector),
+                 available: names, strategy_count: strategies.length };
+      }
+      return _wrap(strategies[idx], _reportOf(strategies[idx].s));
+    }
     // Prefer one with a computed report (has .performance).
     for (var j = 0; j < strategies.length; j++) {
       var rd = _reportOf(strategies[j].s);
-      if (rd && rd.performance) return { strat: strategies[j].s, report: rd, name: strategies[j].name, strategy_count: strategies.length };
+      if (rd && rd.performance) return _wrap(strategies[j], rd);
     }
     // None computed — return the first so callers can hint "open the panel".
-    if (strategies.length) return { strat: strategies[0].s, report: null, name: strategies[0].name, strategy_count: strategies.length };
+    if (strategies.length) return _wrap(strategies[0], null);
     return null;
   }
   // TradingView never computes a report for a hidden strategy (crossed-out eye
@@ -241,14 +271,16 @@ async function ensureStrategyTesterReady(maxWaitMs = 6000) {
   return { status, unhidden: unhidden || [] };
 }
 
-export async function getStrategyResults() {
+export async function getStrategyResults({ strategy } = {}) {
   const ready = await ensureStrategyTesterReady();
+  const sel = strategy === undefined || strategy === null ? 'undefined' : safeString(strategy);
   const results = await evaluate(`
     (function() {
       ${FIND_STRATEGY_JS}
       try {
-        var found = findStrategy();
+        var found = findStrategy(${sel});
         if (!found) return {metrics: {}, source: 'internal_api', error: 'No strategy found on chart. Add a strategy first (e.g. indicator_add with a "... Strategy" script).'};
+        if (found.error) return {metrics: {}, source: 'internal_api', error: found.error, available_strategies: found.available};
         var rd = found.report;
         if (!rd || !rd.performance) return {metrics: {}, source: 'internal_api', error: 'Strategy report not computed yet. Retry in a few seconds; if it persists, check the Strategy Tester panel is open (ui_open_panel strategy-tester) and the strategy is not hidden on the chart.'};
         var perf = rd.performance;
@@ -278,7 +310,8 @@ export async function getStrategyResults() {
         var clean = {};
         for (var k in metrics) { if (metrics[k] !== null && metrics[k] !== undefined) clean[k] = metrics[k]; }
         var currency = rd.currency || null;
-        return {metrics: clean, currency: currency, strategy: found.name, source: 'internal_api'};
+        return {metrics: clean, currency: currency, strategy: found.name, source: 'internal_api',
+                strategy_count: found.strategy_count, available_strategies: found.available};
       } catch(e) { return {metrics: {}, source: 'internal_api', error: e.message}; }
     })()
   `);
@@ -286,52 +319,105 @@ export async function getStrategyResults() {
     success: Object.keys(results?.metrics || {}).length > 0,
     metric_count: Object.keys(results?.metrics || {}).length,
     strategy: results?.strategy, currency: results?.currency, source: results?.source,
+    strategy_count: results?.strategy_count,
+    available_strategies: results?.available_strategies,
     metrics: results?.metrics || {},
     ...(ready.unhidden.length && { unhidden_strategies: ready.unhidden, note: 'Strategy was hidden on the chart; it was made visible so the report could compute.' }),
     error: results?.error,
   };
 }
 
-export async function getTrades({ max_trades } = {}) {
+/**
+ * Normalise one TradingView report trade record into a flat, timestamped shape.
+ *
+ * TradingView's record is terse and nested:
+ *   { e: {c,p,tm,b,tp}, x: {c,p,tm,b,tp}, q, tp:{v,p}, cm }
+ * where `e`/`x` are entry/exit, `p` price, `tm` epoch-ms, `b` bar index and
+ * `tp` a type code (le/lx = long entry/exit, se/sx = short entry/exit).
+ *
+ * Exported and pure so the mapping is unit-testable without a live chart —
+ * driving a real report requires the Strategy Tester panel to be open AND a
+ * strategy selected in it, which is not reliably scriptable.
+ *
+ * An open trade has no `x`; exit fields are null rather than absent so the
+ * shape is stable for consumers doing column-wise work.
+ */
+export function mapTradeRecord(tr) {
+  const e = (tr && tr.e) || {};
+  const x = (tr && tr.x) || {};
+  const code = String(e.tp || '');
+  const side = code.charAt(0) === 's' ? 'short' : (code.charAt(0) === 'l' ? 'long' : null);
+  const num = (v) => (v === undefined ? null : v);
+  return {
+    side,
+    entry_time_ms: num(e.tm), exit_time_ms: num(x.tm),
+    entry_price: num(e.p), exit_price: num(x.p),
+    qty: num(tr && tr.q),
+    entry_bar_index: num(e.b), exit_bar_index: num(x.b),
+    entry_type: e.tp || null, exit_type: x.tp || null,
+    entry_comment: e.c || null, exit_comment: x.c || null,
+    profit: tr && tr.tp && tr.tp.v !== undefined ? tr.tp.v : null,
+    commission: num(tr && tr.cm),
+  };
+}
+
+export async function getTrades({ max_trades, strategy, oldest_first } = {}) {
   const limit = Math.min(max_trades || 20, MAX_TRADES);
   const ready = await ensureStrategyTesterReady();
+  const sel = strategy === undefined || strategy === null ? 'undefined' : safeString(strategy);
   const trades = await evaluate(`
     (function() {
       ${FIND_STRATEGY_JS}
       try {
-        var found = findStrategy();
+        var found = findStrategy(${sel});
         if (!found) return {trades: [], source: 'internal_api', error: 'No strategy found on chart.'};
-        var strat = found.strat;
-        var orders = strat.ordersData(); if (orders && typeof orders.value === 'function') orders = orders.value();
-        if (!orders || !Array.isArray(orders)) return {trades: [], source: 'internal_api', total_orders: 0, error: 'Strategy orders not computed yet. Open the Strategy Tester panel (ui_open_panel strategy-tester) and retry.'};
-        var total = orders.length;
-        // Return the most RECENT orders (tail) — that's what a trader wants to see.
-        var start = Math.max(0, total - ${limit});
-        var result = [];
-        for (var t = start; t < total; t++) {
-          var o = orders[t];
-          if (typeof o === 'object' && o !== null) {
-            // Map TradingView's terse order keys to readable names.
-            result.push({
-              id: o.id,
-              type: o.tp,
-              side: o.b ? 'buy' : 'sell',
-              entry: o.e,
-              price: o.p,
-              qty: o.q,
-              time_index: o.tm
-            });
-          }
+        if (found.error) return {trades: [], source: 'internal_api', error: found.error, available_strategies: found.available};
+        var rd = found.report;
+        // report.trades is the ONLY array carrying real wall-clock timestamps.
+        //
+        // The obvious sources do not: strat.ordersData() exposes a per-order bar
+        // INDEX in its \`tm\` field (previously surfaced here as "time_index"), and
+        // report.filledOrders has \`tm: 0\` on every entry. A bar index is not
+        // resolvable to a time by any other tool -- the chart series holds only a
+        // few hundred bars (indices can be negative) while a strategy computes over
+        // tens of thousands, so the two index spaces do not even overlap. Callers
+        // doing walk-forward analysis need absolute time for fold splitting, so
+        // read the paired trades array and emit epoch-ms directly.
+        if (!rd || !Array.isArray(rd.trades)) {
+          return {trades: [], source: 'internal_api', total_trades: 0,
+                  strategy: found.name, available_strategies: found.available,
+                  error: 'Strategy trades not computed yet. Open the Strategy Tester panel (ui_open_panel strategy-tester) and retry.'};
         }
-        return {trades: result, total_orders: total, source: 'internal_api'};
+        var T = rd.trades, total = T.length;
+        var oldestFirst = ${oldest_first ? 'true' : 'false'};
+        // Default keeps the historical behaviour: most RECENT first-N (tail).
+        var start = oldestFirst ? 0 : Math.max(0, total - ${limit});
+        var end = oldestFirst ? Math.min(total, ${limit}) : total;
+        // Return TradingView's raw records; normalise in Node (mapTradeRecord)
+        // so the field mapping is a pure function that can be unit-tested
+        // without a live chart.
+        var raw = [];
+        for (var t = start; t < end; t++) {
+          var tr = T[t];
+          if (tr && typeof tr === 'object') raw.push(tr);
+        }
+        return {raw: raw, total_trades: total, source: 'internal_api',
+                strategy: found.name, strategy_count: found.strategy_count,
+                available_strategies: found.available};
       } catch(e) { return {trades: [], source: 'internal_api', error: e.message}; }
     })()
   `);
+  const mapped = Array.isArray(trades?.raw) ? trades.raw.map(mapTradeRecord) : [];
   return {
-    success: (trades?.trades?.length || 0) > 0,
-    trade_count: trades?.trades?.length || 0, total_orders: trades?.total_orders ?? 0,
+    success: mapped.length > 0,
+    trade_count: mapped.length, total_trades: trades?.total_trades ?? 0,
+    strategy: trades?.strategy, strategy_count: trades?.strategy_count,
+    // Always echoed: with several strategies loaded, an unpinned call is
+    // order-dependent and can silently resolve to a different one than a
+    // previous call did. Surfacing the resolved name makes that visible.
+    available_strategies: trades?.available_strategies,
     source: trades?.source, trades: trades?.trades || [],
-    ...(ready.unhidden.length && { unhidden_strategies: ready.unhidden, note: 'Strategy was hidden on the chart; it was made visible so orders could compute.' }),
+    ...(ready.unhidden.length && { unhidden_strategies: ready.unhidden, note: 'Strategy was hidden on the chart; it was made visible so trades could compute.' }),
     error: trades?.error,
   };
 }
